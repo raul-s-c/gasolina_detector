@@ -2,6 +2,8 @@
 
 PWA móvil para encontrar las gasolineras más baratas alrededor de una ubicación en España. No usa cuentas, base de datos ni servidor: la búsqueda y el cálculo se hacen en el teléfono y el último conjunto de precios queda disponible sin conexión.
 
+Permite buscar por nombre completo o parcial, por palabras en cualquier orden y por código postal. La búsqueda postal usa Nominatim cuando hay conexión; el resto de búsquedas y los precios funcionan con los datos incluidos en la aplicación.
+
 ## Probar en local
 
 La aplicación es estática. Puedes servirla con cualquier servidor HTTP:

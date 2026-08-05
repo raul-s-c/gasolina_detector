@@ -16,6 +16,11 @@ const state = {
   screen: "loading",
   query: "",
   gpsError: "",
+  postcodeLoading: false,
+  postcodeError: "",
+  deferredInstall: null,
+  installHelp: false,
+  isAndroid: /Android/i.test(navigator.userAgent) && !window.matchMedia("(display-mode: standalone)").matches,
 };
 
 const root = document.querySelector("#app");
@@ -29,12 +34,29 @@ const icon = (name) => {
     back: '<path d="m15 18-6-6 6-6"/>',
     chevron: '<path d="m9 18 6-6-6-6"/>',
     fuel: '<path d="M12 3C9 7 6 10 6 14a6 6 0 0 0 12 0c0-4-3-7-6-11Z"/>',
+    download: '<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>',
   };
   return `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths[name]}</svg>`;
 };
 
 function normalize(value = "") {
   return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+function escapeHtml(value = "") {
+  return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[char]);
+}
+
+function searchPlaces(query) {
+  const words = normalize(query).trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  return state.places
+    .filter((place) => words.every((word) => normalize(place.name).includes(word)))
+    .sort((a, b) => {
+      const aName = normalize(a.name);
+      const bName = normalize(b.name);
+      return Number(bName.startsWith(words[0])) - Number(aName.startsWith(words[0])) || aName.localeCompare(bName, "es");
+    });
 }
 
 function distance(a, b) {
@@ -89,18 +111,23 @@ function header(showBack = false) {
 }
 
 function picker() {
-  const matches = state.query.length > 1
-    ? state.places.filter((p) => normalize(p.name).includes(normalize(state.query))).slice(0, 8)
-    : [];
+  const matches = state.query.trim().length > 1 ? searchPlaces(state.query) : [];
+  const postcode = /^\d{5}$/.test(state.query.trim()) ? state.query.trim() : "";
   return `<div class="shell picker-screen">
     ${header(false)}
     <main class="picker-main">
-      <div class="picker-copy"><h2>¿Desde dónde buscas?</h2><p>Usa tu ubicación o escribe un pueblo o ciudad. Tus datos no salen del teléfono.</p></div>
+      <div class="picker-copy"><h2>¿Desde dónde buscas?</h2><p>Usa tu ubicación o escribe un pueblo, ciudad o código postal. La búsqueda por nombre funciona sin conexión; el código postal necesita internet.</p></div>
       <button class="primary locate-button" data-action="gps">${icon("locate")} Usar mi ubicación</button>
+      ${state.isAndroid ? `<button class="secondary install-button" data-action="install">${icon("download")} Instalar en Android</button>` : ""}
+      ${state.installHelp ? `<p class="message install-help">Si no aparece el aviso, abre el menú ⋮ de Chrome y toca <b>Instalar aplicación</b> o <b>Añadir a pantalla de inicio</b>.</p>` : ""}
       ${state.gpsError ? `<p class="message error">${state.gpsError}</p>` : ""}
       <div class="divider"><span>o busca un lugar</span></div>
-      <label class="search-field">${icon("search")}<input id="place-search" type="search" value="${state.query}" placeholder="Pueblo o ciudad" autocomplete="off" enterkeyhint="search" autofocus /></label>
-      <div class="search-results">${matches.map((p) => `<button data-place="${encodeURIComponent(p.name)}"><span>${p.name}</span>${icon("chevron")}</button>`).join("")}</div>
+      <label class="search-field">${icon("search")}<input id="place-search" type="search" value="${escapeHtml(state.query)}" placeholder="Pueblo, ciudad o código postal" autocomplete="off" enterkeyhint="search" autofocus /></label>
+      ${postcode ? `<button class="postcode-result" data-postcode="${postcode}" ${state.postcodeLoading ? "disabled" : ""}>${icon("pin")}<span>${state.postcodeLoading ? "Buscando código postal…" : `Buscar cerca del código postal ${postcode}`}</span>${icon("chevron")}</button>` : ""}
+      ${state.postcodeError ? `<p class="message error">${state.postcodeError}</p>` : ""}
+      ${matches.length ? `<p class="result-count">${matches.length} ${matches.length === 1 ? "lugar encontrado" : "lugares encontrados"}</p>` : ""}
+      <div class="search-results">${matches.slice(0, 40).map((p) => `<button data-place="${encodeURIComponent(p.name)}"><span>${p.name}</span>${icon("chevron")}</button>`).join("")}</div>
+      ${matches.length > 40 ? `<p class="result-count">Escribe alguna palabra más para afinar los resultados.</p>` : ""}
       <p class="offline-note">${state.stations.length.toLocaleString("es-ES")} estaciones disponibles sin conexión</p>
     </main>
   </div>`;
@@ -143,14 +170,36 @@ function render() {
 }
 
 root.addEventListener("click", (event) => {
-  const button = event.target.closest("[data-action], [data-place], [data-fuel]");
+  const button = event.target.closest("[data-action], [data-place], [data-fuel], [data-postcode]");
   if (!button) return;
   if (button.dataset.place) selectOrigin(state.places.find((p) => p.name === decodeURIComponent(button.dataset.place)));
   if (button.dataset.fuel) { state.fuel = button.dataset.fuel; localStorage.setItem("fuel", state.fuel); render(); }
+  if (button.dataset.postcode) {
+    state.postcodeLoading = true; state.postcodeError = ""; render();
+    const code = button.dataset.postcode;
+    fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=es&postalcode=${encodeURIComponent(code)}&limit=1&accept-language=es`)
+      .then((response) => { if (!response.ok) throw new Error("postcode"); return response.json(); })
+      .then((places) => {
+        if (!places.length) throw new Error("not-found");
+        const place = places[0];
+        const locality = place.display_name.split(",").slice(0, 2).join(",");
+        selectOrigin({ name: `CP ${code} · ${locality}`, lat: Number(place.lat), lon: Number(place.lon) });
+      })
+      .catch(() => { state.postcodeLoading = false; state.postcodeError = "No hemos podido localizar ese código postal. Comprueba el número o inténtalo con el nombre del municipio."; render(); });
+  }
   const action = button.dataset.action;
   if (action === "change" || action === "back") { state.screen = state.origin && action === "back" ? "results" : "picker"; render(); }
   if (action === "refresh") location.reload();
   if (action === "expand") { state.radius = 30; localStorage.setItem("radius", "30"); render(); }
+  if (action === "install") {
+    if (state.deferredInstall) {
+      const prompt = state.deferredInstall;
+      prompt.prompt();
+      prompt.userChoice.finally(() => { state.deferredInstall = null; render(); });
+    } else {
+      state.installHelp = true; render();
+    }
+  }
   if (action === "gps") {
     button.disabled = true; button.innerHTML = `${icon("locate")} Localizando…`;
     navigator.geolocation.getCurrentPosition(
@@ -179,5 +228,12 @@ async function init() {
   render();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js");
 }
+
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  state.deferredInstall = event;
+  render();
+});
+window.addEventListener("appinstalled", () => { state.deferredInstall = null; state.isAndroid = false; render(); });
 
 init();
