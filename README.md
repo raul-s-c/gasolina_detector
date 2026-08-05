@@ -4,6 +4,8 @@ PWA móvil para encontrar las gasolineras más baratas alrededor de una ubicaci�
 
 Permite buscar por nombre completo o parcial, por palabras en cualquier orden y por código postal. La búsqueda postal usa Nominatim cuando hay conexión; el resto de búsquedas y los precios funcionan con los datos incluidos en la aplicación.
 
+Las estaciones favoritas se guardan en `localStorage`, sin cuentas ni servidor. El modo Ruta usa Nominatim para resolver salida y destino y OSRM para comparar el trayecto base con una parada en cada estación candidata; ordena las opciones combinando el coste de un depósito de 50 L, el combustible del desvío y el tiempo adicional.
+
 ## Probar en local
 
 La aplicación es estática. Puedes servirla con cualquier servidor HTTP:

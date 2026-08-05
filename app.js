@@ -21,6 +21,13 @@ const state = {
   deferredInstall: null,
   installHelp: false,
   isAndroid: /Android/i.test(navigator.userAgent) && !window.matchMedia("(display-mode: standalone)").matches,
+  favorites: new Set(JSON.parse(localStorage.getItem("favorites") || "[]")),
+  routeFrom: "",
+  routeTo: "",
+  routeLoading: false,
+  routeError: "",
+  routeSummary: null,
+  routeResults: [],
 };
 
 const root = document.querySelector("#app");
@@ -35,6 +42,10 @@ const icon = (name) => {
     chevron: '<path d="m9 18 6-6-6-6"/>',
     fuel: '<path d="M12 3C9 7 6 10 6 14a6 6 0 0 0 12 0c0-4-3-7-6-11Z"/>',
     download: '<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>',
+    heart: '<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.7-7.5a5.5 5.5 0 0 0 1.1-8.9Z"/>',
+    swap: '<path d="m7 7 3-3 3 3"/><path d="M10 4v12"/><path d="m17 17-3 3-3-3"/><path d="M14 20V8"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    road: '<path d="M9 3 7 21M15 3l2 18M12 7v3M12 14v3"/>',
   };
   return `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths[name]}</svg>`;
 };
@@ -81,8 +92,23 @@ function flattenData(data) {
 
 function formatPrice(price) { return Number(price).toFixed(3).replace(".", ","); }
 function formatDistance(km) { return km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1).replace(".", ",")} km`; }
+function formatDuration(minutes) { const rounded = Math.max(1, Math.round(minutes / 5) * 5); const hours = Math.floor(rounded / 60); const rest = rounded % 60; return hours ? `${hours} h${rest ? ` ${rest} min` : ""}` : `${rest} min`; }
 function dateLabel(raw) { return new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" }).format(new Date(`${raw}T12:00:00`)); }
 function mapsUrl(station) { return `https://www.google.com/maps/dir/?api=1&destination=${station.lat},${station.lon}`; }
+function stationId(station) { return `${station.lat.toFixed(5)},${station.lon.toFixed(5)}`; }
+function isFavorite(station) { return state.favorites.has(stationId(station)); }
+function favoriteButton(station) {
+  const active = isFavorite(station);
+  return `<button class="favorite-button${active ? " active" : ""}" data-favorite="${stationId(station)}" aria-label="${active ? "Quitar de favoritas" : "Añadir a favoritas"}" aria-pressed="${active}">${icon("heart")}</button>`;
+}
+
+function bottomNav(active) {
+  return `<nav class="bottom-nav three" aria-label="Navegación">
+    <button class="${active === "near" ? "active" : ""}" data-action="near">${icon("pin")}<span>Cerca</span></button>
+    <button class="${active === "route" ? "active" : ""}" data-action="route-mode">${icon("route")}<span>Ruta</span></button>
+    <button class="${active === "search" ? "active" : ""}" data-action="change">${icon("search")}<span>Buscar</span></button>
+  </nav>`;
+}
 
 function selectOrigin(origin) {
   state.origin = origin;
@@ -130,14 +156,17 @@ function picker() {
       ${matches.length > 40 ? `<p class="result-count">Escribe alguna palabra más para afinar los resultados.</p>` : ""}
       <p class="offline-note">${state.stations.length.toLocaleString("es-ES")} estaciones disponibles sin conexión</p>
     </main>
+    ${bottomNav("search")}
   </div>`;
 }
 
 function stationRow(station) {
-  return `<a class="station-row" href="${mapsUrl(station)}" target="_blank" rel="noopener">
-    <div class="station-copy"><strong>${station.rotulo}</strong><span>${station.direccion}</span><small>${icon("pin")} ${formatDistance(station.distance)} · ${station.horario || "Horario no disponible"}</small></div>
-    <div class="row-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span></div>${icon("chevron")}
-  </a>`;
+  return `<div class="station-row">
+    <a class="station-main" href="${mapsUrl(station)}" target="_blank" rel="noopener">
+      <div class="station-copy"><strong>${station.rotulo}</strong><span>${station.direccion}</span><small>${icon("pin")} ${formatDistance(station.distance)} · ${station.horario || "Horario no disponible"}</small></div>
+      <div class="row-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span></div>${icon("chevron")}
+    </a>${favoriteButton(station)}
+  </div>`;
 }
 
 function results() {
@@ -152,28 +181,156 @@ function results() {
       <div class="fuel-tabs" role="group" aria-label="Tipo de carburante">${FUELS.map((fuel) => `<button data-fuel="${fuel.key}" aria-pressed="${fuel.key === state.fuel}">${icon("fuel")}${fuel.label}</button>`).join("")}</div>
       <div class="radius-control"><label for="radius">Radio</label><input id="radius" type="range" min="1" max="30" value="${state.radius}" /><output>${state.radius} km</output></div>
       ${best ? `<section class="best-card">
-        <div class="best-label">Mejor precio</div>
+        <div class="best-head"><div class="best-label">Mejor precio</div>${favoriteButton(best)}</div>
         <div class="best-grid"><div class="best-price"><b>${formatPrice(best[state.fuel])}</b><span>€/L</span></div><div class="best-station"><strong>${best.rotulo}</strong><span>${best.direccion}</span><small>${icon("pin")} ${formatDistance(best.distance)}</small></div></div>
         <p class="saving">Ahorras <b>${saving.toFixed(2).replace(".", ",")} €</b> por depósito de 50 L</p>
         <a class="primary route-button" href="${mapsUrl(best)}" target="_blank" rel="noopener">${icon("route")} Cómo llegar</a>
       </section>
       <section class="others"><div class="section-title"><h2>Otras cerca</h2><span>${stations.length} en ${state.radius} km</span></div>${stations.slice(1, 15).map(stationRow).join("")}</section>` : `<div class="empty"><h2>No hay precios en este radio</h2><p>Prueba a ampliar la distancia o cambia el combustible.</p><button class="primary" data-action="expand">Ampliar a 30 km</button></div>`}
     </main>
-    <nav class="bottom-nav" aria-label="Navegación"><button class="active">${icon("pin")}<span>Cerca</span></button><button data-action="change">${icon("search")}<span>Buscar</span></button></nav>
+    ${bottomNav("near")}
   </div>`;
+}
+
+function routeSuggestions(value) {
+  return value.trim().length > 1 ? searchPlaces(value).slice(0, 5) : [];
+}
+
+function routeMapsUrl(station) {
+  const from = state.routeSummary?.from;
+  const to = state.routeSummary?.to;
+  if (!from || !to) return mapsUrl(station);
+  return `https://www.google.com/maps/dir/?api=1&origin=${from.lat},${from.lon}&destination=${to.lat},${to.lon}&waypoints=${station.lat},${station.lon}`;
+}
+
+function routeOption(station, featured = false) {
+  return `<article class="route-option${featured ? " featured" : ""}">
+    <div class="route-option-head"><div><strong>${station.rotulo}</strong><span>${station.direccion}</span></div>${favoriteButton(station)}</div>
+    <div class="route-option-body"><div class="route-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span></div>
+      <div class="route-metrics"><span>${icon("clock")} Desvío ${Math.max(0, Math.round(station.detourMin))} min</span><span>${icon("route")} A ${Math.round(station.alongKm)} km</span></div>
+    </div>
+    ${featured ? `<a class="primary route-add" href="${routeMapsUrl(station)}" target="_blank" rel="noopener">${icon("route")} Añadir a ruta</a>` : `<a class="route-link" href="${routeMapsUrl(station)}" target="_blank" rel="noopener">Añadir a ruta ${icon("chevron")}</a>`}
+  </article>`;
+}
+
+function routeScreen() {
+  const fromMatches = routeSuggestions(state.routeFrom);
+  const toMatches = routeSuggestions(state.routeTo);
+  const best = state.routeResults[0];
+  return `<div class="shell route-screen">
+    ${header(false)}
+    <main class="route-main">
+      <h2>Planifica tu ruta</h2>
+      <div class="route-fields">
+        <label><span>Salida</span><input id="route-from" value="${escapeHtml(state.routeFrom)}" placeholder="Pueblo, ciudad o código postal" autocomplete="off" /></label>
+        <button class="swap-button" data-action="swap-route" aria-label="Intercambiar salida y destino">${icon("swap")}</button>
+        <label><span>Destino</span><input id="route-to" value="${escapeHtml(state.routeTo)}" placeholder="Pueblo, ciudad o código postal" autocomplete="off" /></label>
+      </div>
+      ${fromMatches.length && document.activeElement?.id === "route-from" ? `<div class="route-suggestions">${fromMatches.map((place) => `<button data-route-place="from" data-place-name="${encodeURIComponent(place.name)}">${place.name}${icon("chevron")}</button>`).join("")}</div>` : ""}
+      ${toMatches.length && document.activeElement?.id === "route-to" ? `<div class="route-suggestions">${toMatches.map((place) => `<button data-route-place="to" data-place-name="${encodeURIComponent(place.name)}">${place.name}${icon("chevron")}</button>`).join("")}</div>` : ""}
+      <div class="fuel-tabs route-fuels" role="group" aria-label="Combustible para la ruta">${FUELS.map((fuel) => `<button data-fuel="${fuel.key}" aria-pressed="${fuel.key === state.fuel}">${icon("fuel")}${fuel.label}</button>`).join("")}</div>
+      <button class="primary route-search-button" data-action="calculate-route" ${state.routeLoading ? "disabled" : ""}>${state.routeLoading ? "Calculando ruta…" : "Buscar paradas"}</button>
+      ${state.routeError ? `<p class="message error">${state.routeError}</p>` : ""}
+      ${state.routeSummary ? `<div class="route-summary">${icon("road")}<strong>${Math.round(state.routeSummary.distanceKm)} km · ${formatDuration(state.routeSummary.durationMin)}</strong><span>${state.routeResults.length} opciones con poco desvío</span></div>` : ""}
+      ${best ? `<section class="route-results"><h3>Mejor parada</h3>${routeOption(best, true)}${state.routeResults.length > 1 ? `<h3>Otras opciones</h3>${state.routeResults.slice(1, 7).map((station) => routeOption(station)).join("")}` : ""}</section>` : ""}
+    </main>
+    ${bottomNav("route")}
+  </div>`;
+}
+
+async function geocodeLocation(value) {
+  const local = searchPlaces(value)[0];
+  if (local) return { name: local.name, lat: local.lat, lon: local.lon };
+  const response = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=es&q=${encodeURIComponent(value)}&limit=1&accept-language=es`);
+  if (!response.ok) throw new Error("geocode");
+  const results = await response.json();
+  if (!results.length) throw new Error("not-found");
+  return { name: results[0].display_name.split(",").slice(0, 2).join(","), lat: Number(results[0].lat), lon: Number(results[0].lon) };
+}
+
+function corridorMetrics(point, start, end) {
+  const midLat = ((start.lat + end.lat) / 2) * Math.PI / 180;
+  const project = (location) => ({ x: location.lon * 111.32 * Math.cos(midLat), y: location.lat * 110.57 });
+  const p = project(point), a = project(start), b = project(end);
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const lengthSq = dx * dx + dy * dy || 1;
+  const progress = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSq;
+  const clamped = Math.max(0, Math.min(1, progress));
+  const corridorKm = Math.hypot(p.x - (a.x + clamped * dx), p.y - (a.y + clamped * dy));
+  return { progress, corridorKm };
+}
+
+async function calculateRoute() {
+  if (!state.routeFrom.trim() || !state.routeTo.trim()) { state.routeError = "Indica tanto la salida como el destino."; render(); return; }
+  state.routeLoading = true; state.routeError = ""; state.routeResults = []; state.routeSummary = null; render();
+  try {
+    const [from, to] = await Promise.all([geocodeLocation(state.routeFrom), geocodeLocation(state.routeTo)]);
+    const baseUrl = `https://router.project-osrm.org/route/v1/driving/${from.lon},${from.lat};${to.lon},${to.lat}?overview=false`;
+    const baseResponse = await fetch(baseUrl);
+    const baseData = await baseResponse.json();
+    if (!baseResponse.ok || baseData.code !== "Ok" || !baseData.routes?.length) throw new Error("route");
+    const base = baseData.routes[0];
+    const candidates = state.stations
+      .filter((station) => Number.isFinite(station[state.fuel]))
+      .map((station) => ({ ...station, ...corridorMetrics(station, from, to) }))
+      .filter((station) => station.progress > -0.08 && station.progress < 1.08 && station.corridorKm <= 25)
+      .sort((a, b) => (a[state.fuel] + a.corridorKm * .003) - (b[state.fuel] + b.corridorKm * .003))
+      .slice(0, 45);
+    if (!candidates.length) throw new Error("stations");
+    const coords = [from, ...candidates, to].map((point) => `${point.lon},${point.lat}`).join(";");
+    const last = candidates.length + 1;
+    const candidateIndexes = candidates.map((_, index) => index + 1).join(";");
+    const [outboundResponse, inboundResponse] = await Promise.all([
+      fetch(`https://router.project-osrm.org/table/v1/driving/${coords}?sources=0&destinations=${candidateIndexes};${last}&annotations=distance,duration`),
+      fetch(`https://router.project-osrm.org/table/v1/driving/${coords}?sources=${candidateIndexes}&destinations=${last}&annotations=distance,duration`),
+    ]);
+    const [outbound, inbound] = await Promise.all([outboundResponse.json(), inboundResponse.json()]);
+    if (outbound.code !== "Ok" || inbound.code !== "Ok") throw new Error("matrix");
+    const evaluated = candidates.map((station, index) => {
+      const startDistance = outbound.distances[0][index];
+      const endDistance = inbound.distances[index][0];
+      const startDuration = outbound.durations[0][index];
+      const endDuration = inbound.durations[index][0];
+      if (![startDistance, endDistance, startDuration, endDuration].every(Number.isFinite)) return null;
+      const detourKm = Math.max(0, (startDistance + endDistance - base.distance) / 1000);
+      const detourMin = Math.max(0, (startDuration + endDuration - base.duration) / 60);
+      const score = station[state.fuel] * 50 + detourKm * station[state.fuel] * .07 + detourMin * .35;
+      return { ...station, detourKm, detourMin, alongKm: startDistance / 1000, score };
+    }).filter(Boolean).filter((station) => station.detourKm <= 35 && station.detourMin <= 30).sort((a, b) => a.score - b.score);
+    if (!evaluated.length) throw new Error("detour");
+    state.routeSummary = { from, to, distanceKm: base.distance / 1000, durationMin: base.duration / 60 };
+    state.routeResults = evaluated.slice(0, 10);
+  } catch (error) {
+    state.routeError = "No hemos podido calcular esa ruta. Revisa los lugares y la conexión e inténtalo de nuevo.";
+  } finally { state.routeLoading = false; render(); }
 }
 
 function render() {
   if (state.screen === "loading") root.innerHTML = `<div class="loading"><div class="app-mark">${icon("fuel")}</div><strong>Gasolina cerca</strong><span>Cargando precios…</span></div>`;
   else if (state.screen === "error") root.innerHTML = `<div class="loading"><strong>No se pudieron cargar los precios</strong><button class="primary" data-action="refresh">Reintentar</button></div>`;
-  else root.innerHTML = state.screen === "picker" ? picker() : results();
+  else root.innerHTML = state.screen === "picker" ? picker() : state.screen === "route" ? routeScreen() : results();
 }
 
 root.addEventListener("click", (event) => {
-  const button = event.target.closest("[data-action], [data-place], [data-fuel], [data-postcode]");
+  const button = event.target.closest("[data-action], [data-place], [data-fuel], [data-postcode], [data-favorite], [data-route-place]");
   if (!button) return;
+  if (button.dataset.favorite) {
+    const id = button.dataset.favorite;
+    if (state.favorites.has(id)) state.favorites.delete(id); else state.favorites.add(id);
+    localStorage.setItem("favorites", JSON.stringify([...state.favorites]));
+    render(); return;
+  }
+  if (button.dataset.routePlace) {
+    const name = decodeURIComponent(button.dataset.placeName);
+    if (button.dataset.routePlace === "from") state.routeFrom = name; else state.routeTo = name;
+    render(); return;
+  }
   if (button.dataset.place) selectOrigin(state.places.find((p) => p.name === decodeURIComponent(button.dataset.place)));
-  if (button.dataset.fuel) { state.fuel = button.dataset.fuel; localStorage.setItem("fuel", state.fuel); render(); }
+  if (button.dataset.fuel) {
+    state.fuel = button.dataset.fuel; localStorage.setItem("fuel", state.fuel);
+    if (state.screen === "route") { state.routeResults = []; state.routeSummary = null; }
+    render();
+  }
   if (button.dataset.postcode) {
     state.postcodeLoading = true; state.postcodeError = ""; render();
     const code = button.dataset.postcode;
@@ -189,6 +346,10 @@ root.addEventListener("click", (event) => {
   }
   const action = button.dataset.action;
   if (action === "change" || action === "back") { state.screen = state.origin && action === "back" ? "results" : "picker"; render(); }
+  if (action === "near") { state.screen = state.origin ? "results" : "picker"; render(); }
+  if (action === "route-mode") { state.screen = "route"; render(); }
+  if (action === "swap-route") { [state.routeFrom, state.routeTo] = [state.routeTo, state.routeFrom]; state.routeResults = []; state.routeSummary = null; render(); }
+  if (action === "calculate-route") calculateRoute();
   if (action === "refresh") location.reload();
   if (action === "expand") { state.radius = 30; localStorage.setItem("radius", "30"); render(); }
   if (action === "install") {
@@ -213,6 +374,11 @@ root.addEventListener("click", (event) => {
 root.addEventListener("input", (event) => {
   if (event.target.id === "place-search") { state.query = event.target.value; render(); const input = document.querySelector("#place-search"); input?.focus(); input?.setSelectionRange(state.query.length, state.query.length); }
   if (event.target.id === "radius") { state.radius = Number(event.target.value); localStorage.setItem("radius", state.radius); render(); }
+  if (event.target.id === "route-from" || event.target.id === "route-to") {
+    const id = event.target.id;
+    if (id === "route-from") state.routeFrom = event.target.value; else state.routeTo = event.target.value;
+    render(); const input = document.querySelector(`#${id}`); input?.focus(); input?.setSelectionRange(input.value.length, input.value.length);
+  }
 });
 
 async function init() {
@@ -223,7 +389,7 @@ async function init() {
     state.data = await response.json();
     flattenData(state.data);
     const saved = JSON.parse(localStorage.getItem("origin") || "null");
-    if (saved) { state.origin = saved; state.screen = "results"; } else state.screen = "picker";
+    if (saved) { state.origin = saved; state.routeFrom = saved.name; state.screen = "results"; } else state.screen = "picker";
   } catch { state.screen = "error"; }
   render();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js");
