@@ -69,7 +69,7 @@ Incluye en `git add` únicamente los archivos que hayas modificado. Cada `push` 
 - Guarda combustible, radio, última ubicación y favoritas en `localStorage`.
 - Abre una estación en Google Maps.
 - Se instala como aplicación en Android o iPhone gracias al manifiesto y al service worker.
-- Mantiene la interfaz, iconos y última instantánea de precios disponibles sin conexión.
+- Consulta precios oficiales vigentes de MITECO al abrir o actualizar, y mantiene la última copia disponible sin conexión.
 - Calcula rutas y recomienda paradas combinando precio y desvío.
 
 ## Arquitectura
@@ -81,7 +81,7 @@ Todo se ejecuta en el navegador:
 | `index.html` | Documento base y metadatos de la PWA |
 | `app.js` | Estado, búsquedas, geolocalización, favoritas, rutas y renderizado |
 | `styles.css` | Diseño adaptable para móvil y escritorio |
-| `data/stations.json` | Instantánea local de estaciones y precios |
+| `data/stations.json` | Instantánea local de respaldo de estaciones y precios |
 | `manifest.webmanifest` | Nombre, iconos y configuración instalable |
 | `sw.js` | Caché offline y actualización de archivos |
 | `icons/` | Iconos de navegador, Android e iPhone |
@@ -107,7 +107,17 @@ No hay compilación, dependencias de terceros instaladas ni variables de entorno
 
 El orden real de cada estación lo define `columnas`; no se deben reordenar valores sin actualizar esa lista. Un precio no disponible se representa con `null`.
 
-Para actualizar precios:
+La aplicación intenta descargar precios vigentes desde el API REST oficial de MITECO:
+
+```text
+https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/
+```
+
+Si la descarga funciona, transforma esos datos al formato compacto interno y guarda una copia en `localStorage` para poder seguir funcionando sin conexión. Si falla la red o el servicio oficial, usa la última copia oficial guardada; si no existe, usa `data/stations.json`.
+
+Cada precio visible muestra la fecha y hora de la fuente usada. La fecha procede del campo `Fecha` publicado por MITECO; la instantánea local solo incluye fecha.
+
+Para actualizar la instantánea local de respaldo:
 
 1. Genera o sustituye `data/stations.json` conservando la estructura.
 2. Actualiza `actualizado`.
@@ -181,7 +191,8 @@ Después, confirma en GitHub Actions que **Publicar en GitHub Pages** termina co
 
 ## Limitaciones conocidas
 
-- Los precios corresponden a la fecha indicada en `data/stations.json`; no se actualizan solos.
+- Los precios en vivo dependen del API oficial de MITECO y de que cada estación haya comunicado correctamente sus cambios.
+- Si no hay conexión, la aplicación usa la última copia oficial guardada o la instantánea local de respaldo.
 - Las favoritas viven solamente en el dispositivo y navegador actuales.
 - El modo Ruta depende de la disponibilidad de Nominatim y del servidor público de OSRM.
 - La recomendación de ruta es orientativa: no conoce el nivel real del depósito, consumo del vehículo, tráfico en tiempo real, peajes ni autonomía.

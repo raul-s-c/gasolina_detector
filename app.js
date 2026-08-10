@@ -6,6 +6,17 @@ const FUELS = [
   { key: "glp", label: "GLP" },
 ];
 
+const LIVE_DATA_URL = "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/";
+const LIVE_CACHE_KEY = "liveStationsData";
+const DATA_COLUMNS = ["rotulo", "direccion", "lat", "lon", "gasolina_95_e5", "gasolina_98_e5", "gasoleo_a", "gasoleo_premium", "glp", "horario", "precio_actualizado"];
+const PRICE_FIELDS = {
+  gasolina_95_e5: "Precio Gasolina 95 E5",
+  gasolina_98_e5: "Precio Gasolina 98 E5",
+  gasoleo_a: "Precio Gasoleo A",
+  gasoleo_premium: "Precio Gasoleo Premium",
+  glp: "Precio Gases licuados del petróleo",
+};
+
 const state = {
   data: null,
   places: [],
@@ -28,6 +39,8 @@ const state = {
   routeError: "",
   routeSummary: null,
   routeResults: [],
+  refreshing: false,
+  dataNotice: "",
 };
 
 const root = document.querySelector("#app");
@@ -56,6 +69,88 @@ function normalize(value = "") {
 
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[char]);
+}
+
+function parseSpanishNumber(value = "") {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(String(value).replace(",", "."));
+  return Number.isFinite(number) ? number : null;
+}
+
+function parseMitecoDate(value = "") {
+  const match = String(value).match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (!match) return { updated: new Date().toISOString().slice(0, 10), updatedAt: "" };
+  const [, day, month, year, hour = "00", minute = "00", second = "00"] = match;
+  return {
+    updated: `${year}-${month}-${day}`,
+    updatedAt: `${year}-${month}-${day}T${hour.padStart(2, "0")}:${minute}:${second.padStart(2, "0")}`,
+  };
+}
+
+function transformLiveData(apiData) {
+  const { updated, updatedAt } = parseMitecoDate(apiData.Fecha);
+  const municipios = {};
+  for (const item of apiData.ListaEESSPrecio || []) {
+    const lat = parseSpanishNumber(item.Latitud);
+    const lon = parseSpanishNumber(item["Longitud (WGS84)"]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const prices = Object.fromEntries(Object.entries(PRICE_FIELDS).map(([key, field]) => [key, parseSpanishNumber(item[field])]));
+    if (!Object.values(prices).some(Number.isFinite)) continue;
+    const municipio = item.Municipio || item.Localidad || "Sin municipio";
+    const provincia = item.Provincia || "";
+    const place = provincia ? `${municipio} (${provincia})` : municipio;
+    const row = [
+      item.Rótulo || item.Rotulo || "Sin rótulo",
+      item.Dirección || item.Direccion || "",
+      lat,
+      lon,
+      prices.gasolina_95_e5,
+      prices.gasolina_98_e5,
+      prices.gasoleo_a,
+      prices.gasoleo_premium,
+      prices.glp,
+      item.Horario || "",
+      updatedAt || updated,
+    ];
+    if (!municipios[place]) municipios[place] = [];
+    municipios[place].push(row);
+  }
+  return { actualizado: updated, actualizado_hora: updatedAt, fuente: "MITECO", columnas: DATA_COLUMNS, municipios };
+}
+
+function saveLiveData(data) {
+  try { localStorage.setItem(LIVE_CACHE_KEY, JSON.stringify(data)); } catch {}
+}
+
+function loadSavedLiveData() {
+  try { return JSON.parse(localStorage.getItem(LIVE_CACHE_KEY) || "null"); } catch { return null; }
+}
+
+async function fetchWithTimeout(url, options = {}, timeout = 18000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchLiveData() {
+  const response = await fetchWithTimeout(LIVE_DATA_URL, { cache: "no-store" });
+  if (!response.ok) throw new Error("live-data");
+  return transformLiveData(await response.json());
+}
+
+async function fetchStaticData() {
+  const response = await fetch("./data/stations.json", { cache: "no-cache" });
+  if (!response.ok) throw new Error("static-data");
+  return response.json();
+}
+
+function setData(data) {
+  state.data = data;
+  flattenData(state.data);
 }
 
 function searchPlaces(query) {
@@ -93,7 +188,18 @@ function flattenData(data) {
 function formatPrice(price) { return Number(price).toFixed(3).replace(".", ","); }
 function formatDistance(km) { return km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1).replace(".", ",")} km`; }
 function formatDuration(minutes) { const rounded = Math.max(1, Math.round(minutes / 5) * 5); const hours = Math.floor(rounded / 60); const rest = rounded % 60; return hours ? `${hours} h${rest ? ` ${rest} min` : ""}` : `${rest} min`; }
-function dateLabel(raw) { return new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" }).format(new Date(`${raw}T12:00:00`)); }
+function dateLabel(raw) {
+  if (!raw) return "sin fecha";
+  const date = new Date(raw.includes("T") ? raw : `${raw}T12:00:00`);
+  return new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" }).format(date);
+}
+function dateTimeLabel(raw) {
+  if (!raw) return dateLabel(state.data?.actualizado);
+  if (!raw.includes("T")) return dateLabel(raw);
+  const date = new Date(raw.includes("T") ? raw : `${raw}T12:00:00`);
+  return new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(date);
+}
+function priceDate(station) { return dateTimeLabel(station.precio_actualizado || state.data?.actualizado_hora || state.data?.actualizado); }
 function mapsUrl(station) { return `https://www.google.com/maps/dir/?api=1&destination=${station.lat},${station.lon}`; }
 function stationId(station) { return `${station.lat.toFixed(5)},${station.lon.toFixed(5)}`; }
 function isFavorite(station) { return state.favorites.has(stationId(station)); }
@@ -131,8 +237,8 @@ function header(showBack = false) {
   return `<header class="topbar">
     ${showBack ? `<button class="icon-button" data-action="back" aria-label="Volver">${icon("back")}</button>` : ""}
     <h1>Gasolina cerca</h1>
-    <div class="fresh"><i></i><span>Precios del ${dateLabel(state.data.actualizado)}</span></div>
-    <button class="icon-button" data-action="refresh" aria-label="Actualizar">${icon("refresh")}</button>
+    <div class="fresh"><i></i><span>${state.refreshing ? "Actualizando..." : `MITECO ${dateTimeLabel(state.data.actualizado_hora || state.data.actualizado)}`}</span></div>
+    <button class="icon-button" data-action="refresh" aria-label="Actualizar precios">${icon("refresh")}</button>
   </header>`;
 }
 
@@ -164,7 +270,7 @@ function stationRow(station) {
   return `<div class="station-row">
     <a class="station-main" href="${mapsUrl(station)}" target="_blank" rel="noopener">
       <div class="station-copy"><strong>${station.rotulo}</strong><span>${station.direccion}</span><small>${icon("pin")} ${formatDistance(station.distance)} · ${station.horario || "Horario no disponible"}</small></div>
-      <div class="row-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span></div>${icon("chevron")}
+      <div class="row-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span><small>${priceDate(station)}</small></div>${icon("chevron")}
     </a>${favoriteButton(station)}
   </div>`;
 }
@@ -180,9 +286,10 @@ function results() {
       <button class="origin-control" data-action="change">${icon("pin")}<span>Desde <b>${state.origin.name}</b></span><em>Cambiar</em></button>
       <div class="fuel-tabs" role="group" aria-label="Tipo de carburante">${FUELS.map((fuel) => `<button data-fuel="${fuel.key}" aria-pressed="${fuel.key === state.fuel}">${icon("fuel")}${fuel.label}</button>`).join("")}</div>
       <div class="radius-control"><label for="radius">Radio</label><input id="radius" type="range" min="1" max="30" value="${state.radius}" /><output>${state.radius} km</output></div>
+      ${state.dataNotice ? `<p class="message data-notice">${state.dataNotice}</p>` : ""}
       ${best ? `<section class="best-card">
         <div class="best-head"><div class="best-label">Mejor precio</div>${favoriteButton(best)}</div>
-        <div class="best-grid"><div class="best-price"><b>${formatPrice(best[state.fuel])}</b><span>€/L</span></div><div class="best-station"><strong>${best.rotulo}</strong><span>${best.direccion}</span><small>${icon("pin")} ${formatDistance(best.distance)}</small></div></div>
+        <div class="best-grid"><div class="best-price"><b>${formatPrice(best[state.fuel])}</b><span>€/L</span><small>${priceDate(best)}</small></div><div class="best-station"><strong>${best.rotulo}</strong><span>${best.direccion}</span><small>${icon("pin")} ${formatDistance(best.distance)}</small></div></div>
         <p class="saving">Ahorras <b>${saving.toFixed(2).replace(".", ",")} €</b> por depósito de 50 L</p>
         <a class="primary route-button" href="${mapsUrl(best)}" target="_blank" rel="noopener">${icon("route")} Cómo llegar</a>
       </section>
@@ -206,7 +313,7 @@ function routeMapsUrl(station) {
 function routeOption(station, featured = false) {
   return `<article class="route-option${featured ? " featured" : ""}">
     <div class="route-option-head"><div><strong>${station.rotulo}</strong><span>${station.direccion}</span></div>${favoriteButton(station)}</div>
-    <div class="route-option-body"><div class="route-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span></div>
+    <div class="route-option-body"><div class="route-price"><b>${formatPrice(station[state.fuel])}</b><span>€/L</span><small>${priceDate(station)}</small></div>
       <div class="route-metrics"><span>${icon("clock")} Desvío ${Math.max(0, Math.round(station.detourMin))} min</span><span>${icon("route")} A ${Math.round(station.alongKm)} km</span></div>
     </div>
     ${featured ? `<a class="primary route-add" href="${routeMapsUrl(station)}" target="_blank" rel="noopener">${icon("route")} Añadir a ruta</a>` : `<a class="route-link" href="${routeMapsUrl(station)}" target="_blank" rel="noopener">Añadir a ruta ${icon("chevron")}</a>`}
@@ -305,6 +412,23 @@ async function calculateRoute() {
   } finally { state.routeLoading = false; render(); }
 }
 
+async function refreshPrices() {
+  state.refreshing = true;
+  state.dataNotice = "";
+  render();
+  try {
+    const data = await fetchLiveData();
+    setData(data);
+    saveLiveData(data);
+    state.dataNotice = `Precios oficiales actualizados: ${dateTimeLabel(data.actualizado_hora || data.actualizado)}.`;
+  } catch {
+    state.dataNotice = "No se han podido actualizar los precios oficiales. Sigues viendo la última copia disponible.";
+  } finally {
+    state.refreshing = false;
+    render();
+  }
+}
+
 function render() {
   if (state.screen === "loading") root.innerHTML = `<div class="loading"><div class="app-mark">${icon("fuel")}</div><strong>Gasolina cerca</strong><span>Cargando precios…</span></div>`;
   else if (state.screen === "error") root.innerHTML = `<div class="loading"><strong>No se pudieron cargar los precios</strong><button class="primary" data-action="refresh">Reintentar</button></div>`;
@@ -350,7 +474,7 @@ root.addEventListener("click", (event) => {
   if (action === "route-mode") { state.screen = "route"; render(); }
   if (action === "swap-route") { [state.routeFrom, state.routeTo] = [state.routeTo, state.routeFrom]; state.routeResults = []; state.routeSummary = null; render(); }
   if (action === "calculate-route") calculateRoute();
-  if (action === "refresh") location.reload();
+  if (action === "refresh") refreshPrices();
   if (action === "expand") { state.radius = 30; localStorage.setItem("radius", "30"); render(); }
   if (action === "install") {
     if (state.deferredInstall) {
@@ -384,10 +508,15 @@ root.addEventListener("input", (event) => {
 async function init() {
   render();
   try {
-    const response = await fetch("./data/stations.json");
-    if (!response.ok) throw new Error("data");
-    state.data = await response.json();
-    flattenData(state.data);
+    let data;
+    try {
+      data = await fetchLiveData();
+      saveLiveData(data);
+    } catch {
+      data = loadSavedLiveData() || await fetchStaticData();
+      state.dataNotice = data.fuente === "MITECO" ? "Sin conexión: usando la última copia oficial guardada." : "Sin conexión: usando la instantánea incluida con la app.";
+    }
+    setData(data);
     const saved = JSON.parse(localStorage.getItem("origin") || "null");
     if (saved) { state.origin = saved; state.routeFrom = saved.name; state.screen = "results"; } else state.screen = "picker";
   } catch { state.screen = "error"; }
