@@ -1,4 +1,4 @@
-const CACHE = "gasolina-cerca-v10";
+const CACHE = "gasolina-cerca-v11";
 const APP_SHELL = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.webmanifest", "./icons/icon.svg", "./icons/icon-192.png", "./icons/icon-512.png", "./icons/apple-touch-icon.png", "./data/stations.json"];
 self.addEventListener("install", (event) => event.waitUntil(caches.open(CACHE).then((cache) => Promise.all(APP_SHELL.map(async (url) => {
   const response = await fetch(new Request(url, { cache: "reload" }));

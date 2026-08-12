@@ -35,6 +35,9 @@ const state = {
   favorites: new Set(JSON.parse(localStorage.getItem("favorites") || "[]")),
   routeFrom: "",
   routeTo: "",
+  routeFromPoint: null,
+  routeToPoint: null,
+  routeGpsLoading: "",
   routeLoading: false,
   routeError: "",
   routeSummary: null,
@@ -218,6 +221,8 @@ function bottomNav(active) {
 
 function selectOrigin(origin) {
   state.origin = origin;
+  state.routeFrom = origin.name;
+  state.routeFromPoint = Number.isFinite(origin.lat) && Number.isFinite(origin.lon) ? origin : null;
   state.screen = "results";
   state.query = "";
   localStorage.setItem("origin", JSON.stringify({ name: origin.name, lat: origin.lat, lon: origin.lon }));
@@ -333,6 +338,10 @@ function routeScreen() {
         <button class="swap-button" data-action="swap-route" aria-label="Intercambiar salida y destino">${icon("swap")}</button>
         <label><span>Destino</span><input id="route-to" value="${escapeHtml(state.routeTo)}" placeholder="Pueblo, ciudad o código postal" autocomplete="off" /></label>
       </div>
+      <div class="route-location-actions">
+        <button class="secondary" data-action="route-gps" data-route-target="from" ${state.routeGpsLoading ? "disabled" : ""}>${icon("locate")} ${state.routeGpsLoading === "from" ? "Localizando…" : "GPS en salida"}</button>
+        <button class="secondary" data-action="route-gps" data-route-target="to" ${state.routeGpsLoading ? "disabled" : ""}>${icon("locate")} ${state.routeGpsLoading === "to" ? "Localizando…" : "GPS en destino"}</button>
+      </div>
       ${fromMatches.length && document.activeElement?.id === "route-from" ? `<div class="route-suggestions">${fromMatches.map((place) => `<button data-route-place="from" data-place-name="${encodeURIComponent(place.name)}">${place.name}${icon("chevron")}</button>`).join("")}</div>` : ""}
       ${toMatches.length && document.activeElement?.id === "route-to" ? `<div class="route-suggestions">${toMatches.map((place) => `<button data-route-place="to" data-place-name="${encodeURIComponent(place.name)}">${place.name}${icon("chevron")}</button>`).join("")}</div>` : ""}
       <div class="fuel-tabs route-fuels" role="group" aria-label="Combustible para la ruta">${FUELS.map((fuel) => `<button data-fuel="${fuel.key}" aria-pressed="${fuel.key === state.fuel}">${icon("fuel")}${fuel.label}</button>`).join("")}</div>
@@ -345,7 +354,9 @@ function routeScreen() {
   </div>`;
 }
 
-async function geocodeLocation(value) {
+async function geocodeLocation(value, point = null) {
+  if (point && Number.isFinite(point.lat) && Number.isFinite(point.lon)) return point;
+  if (state.origin && normalize(value) === normalize(state.origin.name) && Number.isFinite(state.origin.lat) && Number.isFinite(state.origin.lon)) return state.origin;
   const local = searchPlaces(value)[0];
   if (local) return { name: local.name, lat: local.lat, lon: local.lon };
   const response = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=es&q=${encodeURIComponent(value)}&limit=1&accept-language=es`);
@@ -371,7 +382,7 @@ async function calculateRoute() {
   if (!state.routeFrom.trim() || !state.routeTo.trim()) { state.routeError = "Indica tanto la salida como el destino."; render(); return; }
   state.routeLoading = true; state.routeError = ""; state.routeResults = []; state.routeSummary = null; render();
   try {
-    const [from, to] = await Promise.all([geocodeLocation(state.routeFrom), geocodeLocation(state.routeTo)]);
+    const [from, to] = await Promise.all([geocodeLocation(state.routeFrom, state.routeFromPoint), geocodeLocation(state.routeTo, state.routeToPoint)]);
     const baseUrl = `https://router.project-osrm.org/route/v1/driving/${from.lon},${from.lat};${to.lon},${to.lat}?overview=false`;
     const baseResponse = await fetch(baseUrl);
     const baseData = await baseResponse.json();
@@ -429,6 +440,37 @@ async function refreshPrices() {
   }
 }
 
+function useRouteGps(target) {
+  if (!navigator.geolocation) {
+    state.routeError = "Este navegador no permite usar GPS. Escribe una salida o destino manual.";
+    render();
+    return;
+  }
+  state.routeGpsLoading = target;
+  state.routeError = "";
+  render();
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      const point = { name: "Mi ubicación", lat: position.coords.latitude, lon: position.coords.longitude };
+      if (target === "from") { state.routeFrom = point.name; state.routeFromPoint = point; } else { state.routeTo = point.name; state.routeToPoint = point; }
+      if (target === "from") {
+        state.origin = point;
+        localStorage.setItem("origin", JSON.stringify(point));
+      }
+      state.routeResults = [];
+      state.routeSummary = null;
+      state.routeGpsLoading = "";
+      render();
+    },
+    () => {
+      state.routeGpsLoading = "";
+      state.routeError = "No hemos podido acceder a tu ubicación. Revisa el permiso GPS o escribe una salida manual.";
+      render();
+    },
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 300000 }
+  );
+}
+
 function render() {
   if (state.screen === "loading") root.innerHTML = `<div class="loading"><div class="app-mark">${icon("fuel")}</div><strong>Gasolina cerca</strong><span>Cargando precios…</span></div>`;
   else if (state.screen === "error") root.innerHTML = `<div class="loading"><strong>No se pudieron cargar los precios</strong><button class="primary" data-action="refresh">Reintentar</button></div>`;
@@ -446,7 +488,7 @@ root.addEventListener("click", (event) => {
   }
   if (button.dataset.routePlace) {
     const name = decodeURIComponent(button.dataset.placeName);
-    if (button.dataset.routePlace === "from") state.routeFrom = name; else state.routeTo = name;
+    if (button.dataset.routePlace === "from") { state.routeFrom = name; state.routeFromPoint = null; } else { state.routeTo = name; state.routeToPoint = null; }
     render(); return;
   }
   if (button.dataset.place) selectOrigin(state.places.find((p) => p.name === decodeURIComponent(button.dataset.place)));
@@ -472,8 +514,9 @@ root.addEventListener("click", (event) => {
   if (action === "change" || action === "back") { state.screen = state.origin && action === "back" ? "results" : "picker"; render(); }
   if (action === "near") { state.screen = state.origin ? "results" : "picker"; render(); }
   if (action === "route-mode") { state.screen = "route"; render(); }
-  if (action === "swap-route") { [state.routeFrom, state.routeTo] = [state.routeTo, state.routeFrom]; state.routeResults = []; state.routeSummary = null; render(); }
+  if (action === "swap-route") { [state.routeFrom, state.routeTo] = [state.routeTo, state.routeFrom]; [state.routeFromPoint, state.routeToPoint] = [state.routeToPoint, state.routeFromPoint]; state.routeResults = []; state.routeSummary = null; render(); }
   if (action === "calculate-route") calculateRoute();
+  if (action === "route-gps") useRouteGps(button.dataset.routeTarget);
   if (action === "refresh") refreshPrices();
   if (action === "expand") { state.radius = 30; localStorage.setItem("radius", "30"); render(); }
   if (action === "install") {
@@ -500,7 +543,7 @@ root.addEventListener("input", (event) => {
   if (event.target.id === "radius") { state.radius = Number(event.target.value); localStorage.setItem("radius", state.radius); render(); }
   if (event.target.id === "route-from" || event.target.id === "route-to") {
     const id = event.target.id;
-    if (id === "route-from") state.routeFrom = event.target.value; else state.routeTo = event.target.value;
+    if (id === "route-from") { state.routeFrom = event.target.value; state.routeFromPoint = null; } else { state.routeTo = event.target.value; state.routeToPoint = null; }
     render(); const input = document.querySelector(`#${id}`); input?.focus(); input?.setSelectionRange(input.value.length, input.value.length);
   }
 });
@@ -518,7 +561,7 @@ async function init() {
     }
     setData(data);
     const saved = JSON.parse(localStorage.getItem("origin") || "null");
-    if (saved) { state.origin = saved; state.routeFrom = saved.name; state.screen = "results"; } else state.screen = "picker";
+    if (saved) { state.origin = saved; state.routeFrom = saved.name; state.routeFromPoint = Number.isFinite(saved.lat) && Number.isFinite(saved.lon) ? saved : null; state.screen = "results"; } else state.screen = "picker";
   } catch { state.screen = "error"; }
   render();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js");
